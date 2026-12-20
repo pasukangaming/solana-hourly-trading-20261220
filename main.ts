@@ -28,18 +28,20 @@ type Order =
 
 const MAX_SLIPPAGE_BPS = 250; // fills move ~15bps by model; 250 tolerates a gap, rejects a dislocation
 const WEIGHT_CAP = 0.235; // stay clear of the 25% harness cap after price drift
-const MIN_TRADE_USD = 120; // below this the fee eats any plausible edge
-const DRIFT_BAND = 0.035; // rebalance a name only past 3.5% of equity drift
+const MIN_TRADE_USD = 250; // below this the fee eats any plausible edge
+const DRIFT_BAND = 0.06; // rebalance a name only past 3.5% of equity drift
 const MAX_HOLD = 4;
-const STOP_DRAWDOWN = 0.09; // trailing exit from the best close since entry
+const STOP_DRAWDOWN = 0.06; // trailing exit from the best close since entry
 
 const history = new Map<string, number[]>(); // closes, oldest first
 const scales = new Map<string, Sym>();
 const peakSinceEntry = new Map<string, number>();
 const entryBar = new Map<string, number>();
+const cooldownUntil = new Map<string, number>();
 let quoteScale = 6;
 let orderSeq = 0;
 let barIndex = -1;
+let warmupBars = 0;
 
 function ema(values: number[], span: number): number {
   const k = 2 / (span + 1);
@@ -66,7 +68,7 @@ function hourlyVol(values: number[]): number {
   return Math.max(0.003, Math.sqrt(varSum));
 }
 
-type Signal = { symbol: string; price: number; score: number; vol: number; rank: number };
+type Signal = { symbol: string; price: number; score: number; vol: number; rank: number; mom12: number; mom24: number; trend: number };
 
 function signalFor(symbol: string): Signal | null {
   const closes = history.get(symbol);
@@ -75,7 +77,7 @@ function signalFor(symbol: string): Signal | null {
   const trend = closes.length >= 6 ? price / ema(closes.slice(-36), Math.min(18, closes.length)) - 1 : 0;
   const score = 0.45 * momentum(closes, 12) + 0.3 * momentum(closes, 24) + 0.25 * trend;
   const vol = hourlyVol(closes);
-  return { symbol, price, score, vol, rank: score / vol };
+  return { symbol, price, score, vol, rank: score / vol, mom12: momentum(closes, 12), mom24: momentum(closes, 24), trend };
 }
 
 function decide(account: { cash_quote_units: string; positions: Pos[]; equity_quote_units: string }): Order[] {
@@ -113,9 +115,17 @@ function decide(account: { cash_quote_units: string; positions: Pos[]; equity_qu
   // the first day is not spent watching (history is still thin then).
   const breadth = signals.filter((s) => s.score > 0).length / signals.length;
   const warm = Math.min(1, barIndex / 18);
-  let budget = 0.25 + 0.7 * breadth;
-  budget = budget * warm + 0.85 * (1 - warm);
-  if (breadth === 0 && barIndex >= 18) budget = 0; // whole tape down: cash beats buy-and-hold
+  // Full exposure is earned, not assumed: only a broad, confirmed uptrend
+  // (most names scoring well) justifies matching buy-and-hold's risk.
+  let budget = breadth >= 5 / 7 ? 0.95 : breadth >= 3 / 7 ? 0.55 : breadth >= 1 / 7 ? 0.28 : 0;
+  budget = budget * warm + 0.75 * (1 - warm);
+  if (breadth === 0 && barIndex >= 12) budget = 0; // whole tape down: cash beats buy-and-hold
+  // Market regime from the median 24h score: in a broad slide even the
+  // "least bad" names mostly keep falling, so cap total exposure hard.
+  const medianScore = [...signals].sort((a, b) => a.score - b.score)[Math.floor(signals.length / 2)].score;
+  if (barIndex >= 12 && medianScore < 0) budget = Math.min(budget, 0.4);
+  if (barIndex >= 12 && medianScore < -0.03) budget = Math.min(budget, 0.25);
+  if (barIndex >= 12 && medianScore < -0.06) budget = Math.min(budget, 0.12);
 
   // Targets for the best positive names (early on: the whole basket,
   // equally, which is the baseline we then have to out-trade).
@@ -123,7 +133,14 @@ function decide(account: { cash_quote_units: string; positions: Pos[]; equity_qu
   if (barIndex < 6) {
     for (const s of signals) targets.set(s.symbol, Math.min(WEIGHT_CAP, budget / signals.length));
   } else {
-    const picks = signals.filter((s) => s.score > 0).slice(0, MAX_HOLD);
+    // A pick must clear a real bar, not just be positive: confirmed
+    // 12h momentum and price above its trend line. Weak bounces inside
+    // a downtrend are where churn fees go to die.
+    const picks = signals
+      .filter((s) => s.score > 0.008 && s.mom12 > 0.003 && s.trend > 0.002)
+      .filter((s) => barIndex < 24 || s.mom24 > 0)
+      .filter((s) => barIndex >= (cooldownUntil.get(s.symbol) ?? 0) || s.score > 0.03)
+      .slice(0, MAX_HOLD);
     const invVol = picks.reduce((a, s) => a + 1 / s.vol, 0);
     for (const s of picks) {
       targets.set(s.symbol, invVol > 0 ? Math.min(WEIGHT_CAP, (budget * (1 / s.vol)) / invVol) : 0);
@@ -140,9 +157,14 @@ function decide(account: { cash_quote_units: string; positions: Pos[]; equity_qu
     const target = targets.get(symbol) ?? 0;
     const peak = peakSinceEntry.get(symbol) ?? sig?.price ?? 0;
     const stopped = sig !== undefined && peak > 0 && sig.price < peak * (1 - STOP_DRAWDOWN) && barIndex >= 6;
-    const broken = sig !== undefined && barIndex >= 12 && sig.score < -0.01;
+    const broken = sig !== undefined && barIndex >= 8 && sig.score < -0.003 && sig.trend < 0;
+    // Minimum hold: a fresh position is not flipped on one soft bar.
+    // Only a stop, or a decisively negative score, overrides it.
+    const heldBars = barIndex - (entryBar.get(symbol) ?? barIndex);
+    const decisive = sig !== undefined && sig.score < -0.015;
     let sellFraction = 0;
-    if (stopped || broken || target === 0) sellFraction = 1;
+    if (stopped || decisive) sellFraction = 1;
+    else if ((broken || target === 0) && heldBars >= 6) sellFraction = 1;
     else if (weight - target > DRIFT_BAND) sellFraction = Math.min(1, (weight - target) / weight);
     if (sellFraction <= 0) continue;
     if (sellFraction < 1 && pos.value * sellFraction < MIN_TRADE_USD) continue;
@@ -152,6 +174,7 @@ function decide(account: { cash_quote_units: string; positions: Pos[]; equity_qu
     if (sellFraction >= 1) {
       peakSinceEntry.delete(symbol);
       entryBar.delete(symbol);
+      cooldownUntil.set(symbol, barIndex + 12); // no revenge re-entry into a falling name
     }
   }
 
@@ -160,11 +183,19 @@ function decide(account: { cash_quote_units: string; positions: Pos[]; equity_qu
   for (const sig of signals) {
     const target = targets.get(sig.symbol) ?? 0;
     if (target <= 0) continue;
+    // New entries are reviewed every sixth bar; exits above run every
+    // bar. Hourly crypto noise is not information worth a 15bps trip.
+    if (barIndex >= 6 && barIndex % 6 !== 0) continue;
+    if (barIndex > 0 && barIndex < 6) continue; // opening basket is bought once, never re-bought
     const current = (held.get(sig.symbol)?.value ?? 0) / equity;
     const gap = target - current;
     if (gap <= DRIFT_BAND && held.has(sig.symbol)) continue;
     if (gap <= 0.01) continue;
-    const spend = Math.min(gap * equity, cashLeft * 0.995);
+    // Scale in: a fresh name gets just over half its target now and the
+    // rest at the next review if it still qualifies, so a one-bar bounce
+    // that reverses costs half as much.
+    const tranche = held.has(sig.symbol) || barIndex === 0 ? gap : Math.min(gap, target * 0.65);
+    const spend = Math.min(tranche * equity, cashLeft * 0.995);
     if (spend < MIN_TRADE_USD) continue;
     cashLeft -= spend;
     orders.push({
@@ -187,11 +218,11 @@ async function main(): Promise<void> {
     if (line.trim() === '') continue;
     const msg = JSON.parse(line) as Record<string, unknown>;
     if (msg.type === 'hello') {
-      const hello = msg as unknown as { symbols: Sym[]; capital: { quote_scale: number } };
+      const hello = msg as unknown as { symbols: Sym[]; capital: { quote_scale: number }; warmup_bars?: number };
+      warmupBars = hello.warmup_bars ?? 0;
       quoteScale = hello.capital.quote_scale;
       for (const s of hello.symbols) scales.set(s.symbol, s);
     } else if (msg.type === 'batch') {
-      barIndex++;
       const batch = msg as unknown as { seq: number; bars: Bar[]; account: { cash_quote_units: string; positions: Pos[]; equity_quote_units: string } };
       for (const bar of batch.bars) {
         const sym = scales.get(bar.symbol);
@@ -201,7 +232,8 @@ async function main(): Promise<void> {
         if (closes.length > 96) closes.shift();
         history.set(bar.symbol, closes);
       }
-      const orders = decide(batch.account);
+      barIndex = batch.seq - warmupBars;
+      const orders = barIndex < 0 ? [] : decide(batch.account);
       process.stdout.write(`${JSON.stringify({ type: 'reply', seq: batch.seq, orders })}\n`);
     } else if (msg.type === 'done') {
       break;

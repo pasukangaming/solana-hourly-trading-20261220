@@ -23,10 +23,12 @@ next bar's open. Nothing is traded for real.
   assets are trending up; when none are, the bot goes to cash — the one
   position that reliably beats buy-and-hold in a falling tape.
 - **Cut losers, let winners run.** A name whose score breaks negative, or
-  that falls 9% from its best close since entry, is sold outright.
+  that falls 6% from its best close since entry, is sold outright.
 - **Trade rarely on purpose.** A position is only rebalanced when it
-  drifts more than 3.5% of equity from target, and never in clips under
-  $120, so the 10bps fee plus slippage is paid for signal, not noise.
+  drifts more than 6% of equity from target, and never in clips under
+  $250. New names scale in over two reviews six bars apart, entries
+  require confirmed 12h/24h momentum above the trend line, and a sold
+  name cools down for twelve bars before it can be bought again, so the 10bps fee plus slippage is paid for signal, not noise.
 
 The bot is deterministic: no clock, no environment, no randomness. The
 same bars always produce the same orders, which the replay harness
